@@ -25,6 +25,7 @@ const SCALE = 1_000_000_000_000n; // price = quote/token reserves, scaled by 1e1
 const SIZE = (LAMPORTS_PER_SOL * 2n) / 10n; // 0.2 SOL per ticket
 const PROBE_SIZE = LAMPORTS_PER_SOL / 100n; // 0.01 SOL probe ticket
 const SLIPPAGE_BPS = 500;
+const SELL_SLIPPAGE_BPS = 10000; // exits must fill even in a crash: a bad fill beats holding to zero
 
 const RUNUP_NUM = 140n; // peak >= first-seen price * 1.40
 const DIP_NUM = 70n; // dip <= peak * 0.70
@@ -143,11 +144,16 @@ await runBot({
           // rejected / failed: do not chase this coin again.
           coin.phase = 'done';
         }
-      } else if (fill.side === 'sell' && fill.status === 'filled') {
-        roundTrips++;
-        if (BigInt(fill.quote_lamports) >= coin.buyCost) wins++;
-        else losses++;
-        coin.phase = 'done';
+      } else if (fill.side === 'sell') {
+        if (fill.status === 'filled') {
+          roundTrips++;
+          if (BigInt(fill.quote_lamports) >= coin.buyCost) wins++;
+          else losses++;
+          coin.phase = 'done';
+        }
+        // Rejected / failed sell: keep phase 'bought' so the exit retries
+        // next batch (a duplicate sell in flight, or a crash that outran
+        // the slippage cap) instead of stranding the position.
       }
     }
 
@@ -171,10 +177,15 @@ await runBot({
     };
 
     // 3. Manage open positions: exits first so a slot never buys and sells
-    //    the same coin in one batch.
+    //    the same coin in one batch. Never send a second sell while one is
+    //    already pending for the mint (the first commits the tokens; a
+    //    duplicate is rejected insufficient_tokens).
+    const pendingSell = new Set<string>();
+    for (const p of state.pending.values()) if (p.order.side === 'sell') pendingSell.add(p.order.mint);
     for (const [mint, holding] of state.positions) {
       const coin = coins.get(mint);
       if (!coin || coin.phase !== 'bought') continue;
+      if (pendingSell.has(mint)) continue;
       const curve = state.curves.get(mint);
       if (!curve || curve.complete) continue;
       const value = positionValueLamports(state, mint, holding.token_amount);
@@ -187,7 +198,7 @@ await runBot({
       const slHit = value * 100n <= cost * SL_NUM;
       const agedOut = batch.slot - coin.buySlot >= MAX_HOLD_SLOTS;
       if (tpHit || slHit || trailHit || agedOut) {
-        push({ side: 'sell', mint, token_amount: holding.token_amount, max_slippage_bps: SLIPPAGE_BPS });
+        push({ side: 'sell', mint, token_amount: holding.token_amount, max_slippage_bps: SELL_SLIPPAGE_BPS });
       }
     }
 
@@ -196,6 +207,10 @@ await runBot({
     for (const p of state.pending.values()) if (p.order.side === 'buy') pendingBuy.add(p.order.mint);
     const lateWindow = batch.slot - firstSlot > PROBE_AFTER_SLOTS;
     const allowProbe = lateWindow && boughtCoins < TARGET_COINS && probesUsed < PROBE_MAX;
+    // Orders sent in THIS batch are not in state.pending yet: count them
+    // locally or one batch could breach max_open_positions / overspend cash.
+    const buysThisBatch = new Set<string>();
+    let spentThisBatch = 0n;
 
     for (const [mint, coin] of coins) {
       if (coin.phase !== 'watch' && coin.phase !== 'dipped' && coin.phase !== 'armed') continue;
@@ -231,16 +246,18 @@ await runBot({
 
       if (coin.phase !== 'armed') continue;
       if (pendingBuy.has(mint) || state.positions.has(mint)) continue;
-      if (state.committedPositionCount() >= state.hello.caps.max_open_positions) continue;
+      if (state.committedPositionCount() + buysThisBatch.size >= state.hello.caps.max_open_positions) continue;
 
       const isProbe = boughtCoins < TARGET_COINS && allowProbe;
       const size = isProbe ? PROBE_SIZE : SIZE;
       if (state.maxBuyLamports(mint) < size) continue;
       const txFee = state.txFeeLamports();
-      if (state.freeCashLamports() < size + txFee * 2n) continue;
+      if (state.freeCashLamports() - spentThisBatch < size + txFee * 2n) continue;
 
       if (push({ side: 'buy', mint, quote_lamports: size, max_slippage_bps: SLIPPAGE_BPS })) {
         coin.phase = 'buy-pending';
+        buysThisBatch.add(mint);
+        spentThisBatch += size;
         if (isProbe) probesUsed++;
       }
     }
