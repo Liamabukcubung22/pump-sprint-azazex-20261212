@@ -12,8 +12,10 @@
 //             >= -30% from the peak within 25 slots (a fast dump, not a bleed)
 //   dipped -> armed:  price bounced >= +8% off the dip low within 120 slots
 //             AND at least one buy trade printed after the low (fresh buy flow)
+//             AND the bounce held (price >= low*1.05) for 5 slots, so a
+//             dead-cat bounce mid-freefall does not trigger a buy
 //   armed  -> buy 0.2 SOL once, then manage the position:
-//             TP +6%, SL -12%, trailing 5% (armed at +5%), max hold 90 slots.
+//             TP +6%, SL -6% (symmetric), trailing 5% (armed at +5%), max hold 45 slots.
 // One position per coin, no re-entry. Late in the window, if fewer than 20
 // coins were bought, small 0.01 SOL probe buys keep the round-trip guardrail
 // alive (max 30 probes).
@@ -32,11 +34,12 @@ const DIP_NUM = 70n; // dip <= peak * 0.70
 const DUMP_MAX_SLOTS = 25;
 const BOUNCE_NUM = 108n; // bounce >= dip low * 1.08
 const BOUNCE_MAX_SLOTS = 120;
+const BOUNCE_HOLD_SLOTS = 5; // bounce must hold (price >= low*1.05) for 5 slots: skip dead-cat bounces mid-freefall
 const TP_NUM = 106n; // take profit +6%
-const SL_NUM = 88n; // stop loss -12%
+const SL_NUM = 94n; // stop loss -6% (symmetric with TP)
 const TRAIL_ARM_NUM = 105n; // trailing arms at +5%
 const TRAIL_NUM = 95n; // trailing stop 5% below peak value
-const MAX_HOLD_SLOTS = 90;
+const MAX_HOLD_SLOTS = 45;
 const PROBE_AFTER_SLOTS = 30000;
 const PROBE_MAX = 30;
 const TARGET_COINS = 20;
@@ -53,6 +56,7 @@ interface Coin {
   lowSlot: number;
   phase: Phase;
   lastBuyTradeSlot: number;
+  bounceSlot: number; // first slot the +8% bounce confirmed (-1 = not yet)
   buySlot: number;
   buyCost: bigint;
   buyTokens: bigint;
@@ -94,6 +98,7 @@ function getCoin(state: BotState, mint: string, slot: number): Coin {
     lowSlot: slot,
     phase: 'watch',
     lastBuyTradeSlot: -1,
+    bounceSlot: -1,
     buySlot: -1,
     buyCost: 0n,
     buyTokens: 0n,
@@ -225,10 +230,12 @@ await runBot({
         coin.peakSlot = batch.slot;
         coin.low = price;
         coin.lowSlot = batch.slot;
+        coin.bounceSlot = -1;
         if (coin.phase === 'dipped' || coin.phase === 'armed') coin.phase = 'watch';
       } else if (price < coin.low) {
         coin.low = price;
         coin.lowSlot = batch.slot;
+        coin.bounceSlot = -1;
       }
 
       if (coin.phase === 'watch') {
@@ -241,7 +248,14 @@ await runBot({
         const bounced = price * 100n >= coin.low * BOUNCE_NUM;
         const freshFlow = coin.lastBuyTradeSlot > coin.lowSlot;
         const inWindow = batch.slot - coin.lowSlot <= BOUNCE_MAX_SLOTS;
-        if (bounced && freshFlow && inWindow) coin.phase = 'armed';
+        if (bounced && freshFlow && inWindow) {
+          if (coin.bounceSlot < 0) coin.bounceSlot = batch.slot;
+          const held = batch.slot - coin.bounceSlot >= BOUNCE_HOLD_SLOTS;
+          const stillUp = price * 100n >= coin.low * 105n;
+          if (held && stillUp) coin.phase = 'armed';
+        } else {
+          coin.bounceSlot = -1; // bounce faded: re-confirm from scratch
+        }
       }
 
       if (coin.phase !== 'armed') continue;
